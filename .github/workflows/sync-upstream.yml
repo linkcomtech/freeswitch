@@ -29,33 +29,59 @@ jobs:
           set -euo pipefail
           git fetch --no-tags https://github.com/signalwire/freeswitch.git refs/heads/master
           upstream=$(git rev-parse FETCH_HEAD)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config http.version HTTP/1.1
+          git config http.postBuffer 524288000
+
+          # On an empty repository, try the full history first. Only use a
+          # snapshot if GitHub rejects the initial history transfer.
+          snapshot=false
+          initial=false
           if git merge-base --is-ancestor "$upstream" HEAD; then
             echo "Already up to date with upstream at $upstream." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          elif git merge-base HEAD "$upstream" >/dev/null; then
+            tree=$(git merge-tree --write-tree HEAD "$upstream") || {
+              echo '::error::Merge conflict. Resolve manually. Nothing pushed.'
+              exit 1
+            }
+          elif [[ $(git ls-tree -r --name-only HEAD) == .github/workflows/sync-upstream.yml ]]; then
+            initial=true
+            tree=$(git rev-parse "$upstream^{tree}")
+          else
+            snapshot=true
+            base=$(git log -1 --first-parent --grep='^FreeSWITCH-Source: ' --format='%(trailers:key=FreeSWITCH-Source,valueonly)')
+            [[ $base =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$base" "$upstream" || {
+              echo '::error::Cannot verify the prior upstream commit. Nothing pushed.'
+              exit 1
+            }
+            if [[ $base == "$upstream" ]]; then
+              echo "Already up to date with upstream at $upstream." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            tree=$(git merge-tree --write-tree --merge-base="$base" HEAD "$upstream") || {
+              echo '::error::Merge conflict. Resolve manually. Nothing pushed.'
+              exit 1
+            }
           fi
 
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          # Bootstrap only an empty copy containing this workflow alone.
-          flags=()
-          if [[ $(git rev-list --count HEAD) == 1 && $(git ls-tree -r --name-only HEAD) == .github/workflows/sync-upstream.yml ]]; then
-            flags+=(--allow-unrelated-histories)
-          fi
-          if ! git merge --no-ff --no-commit "${flags[@]}" "$upstream"; then
-            echo '::error::Merge failed. Resolve conflicts manually. No changes were pushed.'
-            git diff --name-only --diff-filter=U
-            git merge --abort || true
-            exit 1
-          fi
-
-          # Workflow edits require separate review and permissions on GitHub.
+          git read-tree "$tree"
           if ! git diff --cached --quiet -- .github/workflows; then
-            echo '::warning::Kept local Actions workflows. Review the upstream workflow changes in the run summary.'
             echo '### Workflow changes requiring manual review' >> "$GITHUB_STEP_SUMMARY"
             git diff --cached --name-status -- .github/workflows >> "$GITHUB_STEP_SUMMARY"
-            git restore --source=HEAD --staged --worktree -- .github/workflows
+            git restore --source=HEAD --staged -- .github/workflows
           fi
-
-          git commit -m "Sync signalwire/freeswitch master at $upstream"
-          git push origin HEAD:refs/heads/master
-          echo "Merged upstream through $upstream into master." >> "$GITHUB_STEP_SUMMARY"
+          tree=$(git write-tree)
+          if [[ $snapshot == false ]]; then
+            merged=$(git commit-tree "$tree" -p HEAD -p "$upstream" -m "Merge signalwire/freeswitch at $upstream")
+            if git push origin "$merged:refs/heads/master"; then
+              echo "Merged upstream through $upstream with commit history." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            [[ $initial == true ]] || exit 1
+            echo '::warning::Initial push failed. Trying a source snapshot without old history.'
+          fi
+          commit=$(git commit-tree "$tree" -p HEAD -m 'Sync FreeSWITCH source files' -m "FreeSWITCH-Source: $upstream")
+          git push origin "$commit:refs/heads/master"
+          echo "Synced source snapshot at $upstream without upstream history." >> "$GITHUB_STEP_SUMMARY"
